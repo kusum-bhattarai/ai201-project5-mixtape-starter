@@ -68,3 +68,25 @@ For comparison, the *playlist add* flow through the same file: `POST /playlists/
 I read all five issue descriptions before starting. All five map cleanly onto one service file each. Plan: fix all five (core 3 + both stretch fixes), starting with the ones I can reproduce live against the seeded DB (#5 playlist, #4 notifications, #3 search), then the two time-dependent ones (#1 streak, #2 feed) reproduced with controlled datetimes. I'll also add regression tests for the two services that have no test coverage (feed, notifications).
 
 ---
+
+--
+
+## Bug Reproductions (Milestone 2 — before any fix)
+
+All reproductions were done against a freshly seeded DB (`python seed_data.py`), with the app running via `FLASK_APP=app:create_app flask run`. Full details are folded into the "How I reproduced it" field of each RCA entry below; this section records the state I confirmed **before touching any code**:
+
+| Issue | Reproduced by | Observed (pre-fix) |
+|---|---|---|
+| #1 streak | failing test `test_streak_increments_on_sunday` + calling `update_listening_streak` directly with a Saturday `last_listened_at` and a Sunday `now` | streak 12 → **1** on Sunday (expected 13) |
+| #2 feed | inserted a `ListeningEvent` for darius at 23:00 UTC *yesterday*, called `GET /feed/<nova>/listening-now` "this morning" (UTC today) | darius (and two other friends with yesterday-only events) shown as "listening now" |
+| #3 search | `GET /songs/search?q=Anthem` + inspecting the query's raw SQL result rows | the underlying query returns **3 rows** for the one matching 3-tag song (one per tag); see RCA for why the HTTP response masks this on the pinned SQLAlchemy version |
+| #4 notifications | `POST /songs/<id>/rate` (kenji rates nova's song 5★), then `GET /users/<nova>/notifications` | rating saved and returned 201, notification count unchanged (1 → 1) |
+| #5 playlist | `GET /playlists/<Friday Energy>/songs` on a playlist with 7 `playlist_entries` rows | `count: 6`, and the missing title is the one with the highest `position` (last added) |
+
+One extra finding while reproducing #4/#5: `POST /playlists/<id>/songs` currently 500s (`NOT NULL constraint failed: playlist_entries.position`) because `add_to_playlist` appends via the `playlist.songs` relationship without supplying the required `position`/`added_by` columns. This is **not one of the five tracked issues**, so I left it out of scope and reproduced playlist adds the way `seed_data.py` does (direct `playlist_entries.insert()` with an explicit position).
+
+---
+
+## Root Cause Analyses
+
+*(One entry per fix, written immediately after each fix, one commit per fix.)*
