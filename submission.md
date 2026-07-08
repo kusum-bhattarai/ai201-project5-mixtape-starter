@@ -69,8 +69,6 @@ I read all five issue descriptions before starting. All five map cleanly onto on
 
 ---
 
---
-
 ## Bug Reproductions (Milestone 2 — before any fix)
 
 All reproductions were done against a freshly seeded DB (`python seed_data.py`), with the app running via `FLASK_APP=app:create_app flask run`. Full details are folded into the "How I reproduced it" field of each RCA entry below; this section records the state I confirmed **before touching any code**:
@@ -90,3 +88,13 @@ One extra finding while reproducing #4/#5: `POST /playlists/<id>/songs` currentl
 ## Root Cause Analyses
 
 *(One entry per fix, written immediately after each fix, one commit per fix.)*
+
+### Issue #1 — My listening streak keeps resetting
+
+**How I reproduced it.** Two ways, before changing any code. First, the existing test suite: `pytest tests/test_streaks.py` fails on `test_streak_increments_on_sunday` (Saturday streak 1 → Sunday listen → still 1 instead of 2). Second, I recreated kenji's exact scenario in a REPL with controlled datetimes: set a user's `listening_streak = 12` and `last_listened_at` to a Saturday (2026-07-04 21:00 UTC), then called `update_listening_streak(user, sunday_morning)` with 2026-07-05 09:00 UTC. Result: streak = **1**, expected 13. The same call with a Monday–Saturday "now" increments correctly, matching kenji's report that it only happens on Sundays and that Monday "started counting again."
+
+**How I found the root cause.** The README maps this issue to `services/streak_service.py`. I started from the route: `POST /songs/<id>/listen` in `routes/songs.py` → `record_listening_event()` → `update_listening_streak()`. That function has exactly one branch that increments and one that resets, so I read the branch conditions. The increment condition on line 73 was `days_since_last == 1 and today.weekday() != 6`. The `days_since_last == 1` part is the real "consecutive day" check; the extra weekday clause was the suspicious part. I confirmed that `datetime(2026, 7, 5).weekday()` returns `6` (Sunday), which makes the whole condition `False` on Sundays and drops execution into the `else: user.listening_streak = 1` branch. That was the moment of certainty: the failing input (any Sunday) deterministically selects the reset branch even when the user listened yesterday.
+
+**The root cause.** Python's `datetime.weekday()` returns 6 for Sunday. The increment branch required `today.weekday() != 6` *in addition to* the consecutive-day check, so a listen whose "today" is a Sunday could never take the increment path — even when the user listened on Saturday. Whether two listens are on consecutive days is fully determined by comparing calendar dates (`days_since_last == 1`); the weekday of "today" is irrelevant. The extra clause looks like a leftover from a misguided "new week" special case (as if streaks should restart when the week turns over), and it silently converted every Saturday→Sunday continuation into a full reset. That matches both details in the report: it only ever happened on Sundays, and the streak resumed normal counting (1 → 2) on Monday, because Monday's `weekday()` is 0.
+
+**My fix and side-effect check.** I removed the `and today.weekday() != 6` clause, leaving `elif days_since_last == 1:` (`streak_service.py:73`). Consecutive-day detection now depends only on the date difference, which is the documented rule in the function's own docstring ("If the user listened yesterday: streak increments by 1"). Side-effect check: all five streak tests pass, including the previously-failing Sunday test and — important for the other side of the boundary — `test_streak_resets_after_skipped_day` (a genuinely skipped day still resets to 1) and `test_streak_does_not_double_count_same_day` (same-day listens still don't increment). I also spot-checked Sunday→Monday in the REPL (increments, so kenji's streak would now go 13 → 14 on Monday) and a skipped Sunday (Saturday → Monday resets to 1, as it should). The full test suite shows no new failures beyond the two pre-existing failures for Issue #5, which is fixed separately below.
