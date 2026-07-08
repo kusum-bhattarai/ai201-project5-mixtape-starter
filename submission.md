@@ -1,0 +1,70 @@
+# Project 5: Mixtape Bug Hunt — Submission
+
+**Author:** Kusum Bhattarai Sharma
+**Branch:** `bugfix/mixtape`
+
+---
+
+## AI Usage
+
+*(Written at the end of the project — see Milestone 4 section at the bottom of this doc.)*
+
+---
+
+## Codebase Map
+
+*(Written before starting any bug work.)*
+
+### Main files and their roles
+
+- **`app.py`** — Flask application factory (`create_app`). Creates the `db` (SQLAlchemy) object at module level, configures a SQLite database (`mixtape.db` by default), registers the four route blueprints under URL prefixes (`/songs`, `/playlists`, `/users`, `/feed`), and calls `db.create_all()` on startup. Because `db` lives here and `models.py` imports it back (`from app import db`), running `python app.py` double-imports the module — that's why the app must be started with `FLASK_APP=app:create_app flask run`.
+
+- **`models.py`** — All six SQLAlchemy models plus three plain association tables:
+  - `User` — has `listening_streak` (an integer stored directly on the user) and `last_listened_at` (the only state the streak logic reads). Friendships are a symmetric many-to-many through the `friendships` table.
+  - `Song` — a song is a *share*: it carries `shared_by` (FK to the user who shared it) and `share_note`. There is no global song catalog separate from shares.
+  - `ListeningEvent` — one row per listen (`user_id`, `song_id`, `listened_at`). This is the raw data behind both the feed and streaks.
+  - `Rating` — one row per (user, song), enforced by a unique constraint. Ratings live in their own table, *not* on `Song`.
+  - `Playlist` — playlist membership goes through the `playlist_entries` association table, which is not a model class but a plain `db.Table` with extra columns: `position` (NOT NULL — songs have an explicit order), `added_by` (NOT NULL), and `added_at`.
+  - `Notification` — generic notification row: `user_id` (recipient), a `notification_type` string (e.g. `song_added_to_playlist`), and a pre-rendered `body` text. Notifications are *created inline* by whatever service performs the triggering action — there is no event system or hook; if a service doesn't explicitly call `create_notification`, no notification exists.
+
+- **`routes/`** — Thin HTTP layer. Every route parses input, delegates to exactly one service function, and formats the JSON response (routes translate service `ValueError`s into 4xx responses). No business logic lives here.
+  - `routes/songs.py` — search (`GET /songs/search`), song detail, rating (`POST /songs/<id>/rate` → `notification_service.rate_song`), and listening (`POST /songs/<id>/listen` → `streak_service.record_listening_event`).
+  - `routes/playlists.py` — create playlist, playlist detail, get songs (`GET /playlists/<id>/songs` → `playlist_service.get_playlist_songs`), add song (`POST /playlists/<id>/songs` → `notification_service.add_to_playlist` — note the *add* path lives in the notification service, not the playlist service, because adding triggers a notification).
+  - `routes/users.py` — user profile, streak (`GET /users/<id>/streak`), notifications list, mark-as-read.
+  - `routes/feed.py` — `GET /feed/<id>/listening-now` → `feed_service.get_friends_listening_now`, and `GET /feed/<id>/activity` → `feed_service.get_activity_feed`.
+
+- **`services/`** — All business logic. One file per feature area; each of the five open issues maps to exactly one service file:
+  - `streak_service.py` — `record_listening_event` creates a `ListeningEvent` and calls `update_listening_streak`, which compares calendar dates (`now.date()` vs. `user.last_listened_at.date()`) to decide whether to increment, reset, or leave the streak.
+  - `feed_service.py` — `get_friends_listening_now` queries friends' `ListeningEvent`s newer than a cutoff, then dedupes to the most recent event per friend. `get_activity_feed` is the unfiltered variant (most recent N events, any age).
+  - `search_service.py` — `search_songs` does a case-insensitive `ilike` match on title/artist.
+  - `notification_service.py` — `create_notification` plus the two actions that should notify: `add_to_playlist` (adds song to playlist, then notifies the song's sharer unless they added it themselves) and `rate_song` (creates/updates a `Rating`).
+  - `playlist_service.py` — playlist creation and retrieval; `get_playlist_songs` joins `Song` to `playlist_entries` and orders by `position`.
+
+- **`tests/`** — pytest suites for streaks, search, and playlists (each uses an in-memory SQLite app fixture). Notably there are *no* tests for the feed or notification services.
+
+- **`seed_data.py`** — drops and recreates the DB, then seeds 5 users (the same personas who reported the issues), 13 songs with 0/1/3 tags, 3 playlists of 7 songs each, listening events from minutes to days old, and one example `song_added_to_playlist` notification.
+
+### Data flow traced: a user rates a song
+
+`POST /songs/<song_id>/rate` with `{"user_id": ..., "score": ...}` →
+`routes/songs.py:rate()` validates presence of `user_id`/`score`, then calls →
+`notification_service.rate_song(user_id, song_id, score)`, which:
+1. validates `1 <= score <= 5`, loads the `Song` and the rating `User` (raising `ValueError` → 400 if missing),
+2. looks up an existing `Rating` for that (user, song) pair — if found it updates the score in place (this is what keeps the DB consistent with the `unique_user_song_rating` constraint), otherwise inserts a new `Rating` row,
+3. commits and returns the `Rating`, which the route serializes with `to_dict()` → 201.
+
+For comparison, the *playlist add* flow through the same file: `POST /playlists/<id>/songs` → `notification_service.add_to_playlist()` loads song/adder/playlist, appends the song to `playlist.songs`, and then — the step the rating flow lacks — calls `create_notification(user_id=song.shared_by, ...)` so the sharer hears about it, guarded by `if song.shared_by != added_by_user_id`.
+
+### Patterns I noticed
+
+- **Route → single service call.** Every endpoint delegates immediately; services raise `ValueError` for not-found/invalid input and routes convert that to 400/404. Any bug in behavior therefore lives in `services/` (the README says as much).
+- **Notifications are imperative, not event-driven.** A notification only exists if the acting service function explicitly calls `create_notification` right there. There's no listener on `Rating` inserts — which is exactly the architectural shape Issue #4 hints at.
+- **All timestamps are UTC** (`datetime.now(timezone.utc)` defaults on every model), but SQLite stores them naive, so services that compare times must re-attach `tzinfo` (the streak service does this explicitly for `last_listened_at`).
+- **Day-boundary logic appears twice** — streaks compare `date()`s, the feed compares against a time cutoff. Both Issues #1 and #2 are boundary bugs in those comparisons.
+- **`playlist_entries.position` is NOT NULL** — playlist order is explicit, and any code inserting into that table must supply a position.
+
+### Plan
+
+I read all five issue descriptions before starting. All five map cleanly onto one service file each. Plan: fix all five (core 3 + both stretch fixes), starting with the ones I can reproduce live against the seeded DB (#5 playlist, #4 notifications, #3 search), then the two time-dependent ones (#1 streak, #2 feed) reproduced with controlled datetimes. I'll also add regression tests for the two services that have no test coverage (feed, notifications).
+
+---
