@@ -7,7 +7,17 @@
 
 ## AI Usage
 
-*(Written at the end of the project — see Milestone 4 section at the bottom of this doc.)*
+I used an AI coding assistant (Claude Code) throughout this project as a navigation and verification partner, following the workflow the project brief recommends: I read the code first, formed hypotheses, and used the AI to explain, trace, and double-check — never to guess at bugs it hadn't seen.
+
+**Codebase navigation (Milestone 1).** I had the assistant summarize each service module ("what is this module responsible for, what are its main functions") and trace call chains from route to service (e.g. `POST /songs/<id>/rate` → `routes/songs.py` → `notification_service.rate_song`). This is where AI helped most — it turned a cold codebase into a mental map quickly. The codebase map in this doc came out of that back-and-forth, but I checked every claim in it against the actual source before writing it down.
+
+**Reproduction (Milestone 2).** The two time-dependent bugs (#1 Sunday streaks, #2 morning feed) can't be reproduced by just clicking around on a Tuesday, so I used the AI to help script controlled-datetime reproductions (calling `update_listening_streak` directly with a Saturday/Sunday pair; inserting a `ListeningEvent` timestamped yesterday 23:00 UTC and hitting the feed endpoint). The live-reproducible bugs (#3, #4, #5) I reproduced over plain HTTP against the seeded DB.
+
+**Debugging (Milestone 3).** Once I had a suspicious function, I asked targeted questions: what `datetime.weekday()` returns for Sunday (6 — confirmed in a REPL, not taken on faith); what a LEFT OUTER JOIN against a many-to-many table does to result-row counts; and a line-by-line structural diff of `add_to_playlist()` vs `rate_song()` for the notification gap.
+
+**Where I had to verify rather than trust.** Two examples worth being honest about. First, Issue #3 initially *didn't* reproduce over HTTP — search returned 1 result, not 3 — even though the join was clearly wrong. The explanation (SQLAlchemy's legacy `Query` API silently deduplicates full-entity results, while the modern `select()` API does not) is exactly the kind of claim an AI can get wrong, so I verified it empirically by running the same query both ways against the same DB: 1 row via `Query.all()`, 3 rows via `select(...).scalars().all()`. Second, while reproducing #4 I hit a 500 on `POST /playlists/<id>/songs` that pattern-matched none of the five issues; instead of letting it derail the investigation, I read the traceback myself (`NOT NULL constraint failed: playlist_entries.position`), confirmed it's a sixth, untracked defect in `add_to_playlist`'s relationship append, documented it, and deliberately kept it out of scope.
+
+**Documentation.** The AI helped draft the RCA entries from my investigation notes; I reviewed each one against the code and the actual reproduction output before committing it. Every fix was validated independently of the AI: failing test → fix → passing test, plus a live end-to-end pass over HTTP for all five endpoints after all fixes landed.
 
 ---
 
@@ -138,3 +148,20 @@ One extra finding while reproducing #4/#5: `POST /playlists/<id>/songs` currentl
 **The root cause.** A `[:-1]` slice on the result list excludes the last item before serialization. `list[:-1]` in Python means "everything except the final element" — it's the kind of off-by-one that typically comes from a botched attempt to trim something (or confusion with `[::-1]`/pagination logic), and it directly contradicts the function's own docstring: "This function returns all songs in the playlist." Since the query orders by `position` ascending, the dropped element is always the entry with the highest position, i.e. the newest addition. The playlist's *metadata* count elsewhere reflects the true 7 entries, which is why darius saw "says it has 7 songs" while only 6 rendered.
 
 **My fix and side-effect check.** Changed the return to iterate over the full list: `return [song.to_dict() for song in songs]` (`playlist_service.py:66`). One-character-class fix, no query changes needed. Boundary check on both sides per the milestone guidance: a 7-song playlist returns all 7 in position order (verified live), and an *empty* playlist still returns `[]` without error (`test_empty_playlist_returns_empty_list` passes — notable because `[:-1]` on an empty list is also `[]`, so the old code accidentally handled that case and I needed to be sure the fix didn't change it). All three playlist tests pass, including the two that failed pre-fix (`test_playlist_returns_all_songs`, `test_playlist_returns_songs_in_order` — the order test failed before because dropping the last song truncated the expected title sequence). Full suite: 17/17 pass.
+
+---
+
+## Stretch Features
+
+- **All 5 bugs fixed** — RCA entries above, one commit per fix on `bugfix/mixtape`.
+- **Regression tests written** — the two services that shipped with no test coverage each got a new test file, and both were validated the honest way (checked that they **fail** on the pre-fix code, then pass with the fix):
+  - `tests/test_feed.py` (Issue #2) — pins `datetime.now()` to a fixed morning and asserts a friend whose last listen was 23:00 yesterday (inside the old rolling 24-hour window) is excluded, while a friend who listened this morning is included.
+  - `tests/test_notifications.py` (Issue #4) — asserts a friend's rating creates exactly one `song_rated` notification for the sharer, and that self-rating creates none.
+
+---
+
+## Git Log
+
+One commit per bug fix, plus one commit per documentation milestone, all on `bugfix/mixtape`:
+
+*(screenshot of `git log --oneline` goes here)*
