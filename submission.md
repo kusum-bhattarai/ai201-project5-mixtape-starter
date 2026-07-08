@@ -164,4 +164,4 @@ One extra finding while reproducing #4/#5: `POST /playlists/<id>/songs` currentl
 
 One commit per bug fix, plus one commit per documentation milestone, all on `bugfix/mixtape`:
 
-*(screenshot of `git log --oneline` goes here)*
+![git log --oneline on bugfix/mixtape](git-log.png)
